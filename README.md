@@ -1,5 +1,8 @@
 # async-mach-ports
 
+[![Crates.io][crate-badge]][crate]
+[![docs.rs][docs-badge]][docs]
+
 Typed channels between unrelated processes on macOS, over Mach ports.
 
 One process binds a well-known service name with the bootstrap server and holds a
@@ -81,3 +84,8 @@ written. Both are MIT-licensed.
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+[crate]: https://crates.io/crates/async-mach-ports
+[crate-badge]: https://img.shields.io/crates/v/async-mach-ports.svg
+[docs]: https://docs.rs/async-mach-ports
+[docs-badge]: https://docs.rs/async-mach-ports/badge.svg

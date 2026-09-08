@@ -65,6 +65,14 @@ impl Status {
     }
 }
 
+/// Everything that can go wrong on a Mach port channel.
+///
+/// The variants divide into three kinds, and a caller usually cares which:
+/// the other end is not there ([`Error::NotRunning`], [`Error::PeerGone`]),
+/// nothing has happened yet and this call declined to wait
+/// ([`Error::WouldBlock`]), or the message itself could not be made sense of
+/// ([`Error::Encode`], [`Error::Decode`]). Anything else is the kernel or the
+/// bootstrap server refusing, and carries the status it refused with.
 #[derive(Debug)]
 pub enum Error {
     /// No process is registered under the service name. This is the ordinary
@@ -75,7 +83,9 @@ pub enum Error {
     /// The peer is gone. On a reply this means the client stopped waiting; on a
     /// subscriber push it means the subscriber died and should be reaped.
     PeerGone,
-    /// The peer's queue is full and we declined to wait for it.
+    /// Nothing to do yet, and we declined to wait: on a send the peer's queue
+    /// is full, on a receive the port is empty. The ordinary "not now" of a
+    /// caller that asked without waiting, not a failure.
     WouldBlock,
     /// A message arrived that this protocol cannot make sense of.
     Malformed(&'static str),
@@ -115,7 +125,7 @@ impl fmt::Display for Error {
             Self::NotRunning => write!(f, "no process is registered under that service name"),
             Self::AlreadyRunning => write!(f, "another process already owns that service name"),
             Self::PeerGone => write!(f, "the peer has exited"),
-            Self::WouldBlock => write!(f, "the peer's message queue is full"),
+            Self::WouldBlock => write!(f, "nothing is ready and waiting was declined"),
             Self::Malformed(what) => write!(f, "malformed message: {what}"),
             Self::InvalidName => write!(f, "the service name contains an interior NUL"),
             Self::Io(err) => write!(f, "{err}"),

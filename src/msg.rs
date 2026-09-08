@@ -22,6 +22,7 @@ use mach2::message::{
     mach_msg_body_t, mach_msg_descriptor_type_t, mach_msg_header_t, mach_msg_ool_descriptor_t,
     mach_msg_option_t, mach_msg_port_descriptor_t, mach_msg_size_t, mach_msg_type_name_t,
 };
+use mach2::notify::{MACH_NOTIFY_NO_SENDERS, MACH_NOTIFY_SEND_ONCE};
 use mach2::port::{MACH_PORT_NULL, mach_port_name_t, mach_port_t};
 use mach2::traps::mach_task_self;
 use mach2::vm::mach_vm_deallocate;
@@ -410,6 +411,42 @@ impl Outgoing<'_> {
     }
 }
 
+/// Receives without blocking and discards whatever arrives, without trying to
+/// [`parse`] it as one of this protocol's two message shapes.
+///
+/// For a kernel notification (`MACH_NOTIFY_SEND_POSSIBLE`, in particular) the
+/// arrival *is* the answer and the message is a different, simple shape that
+/// `parse` was never built to recognise -- running it through `parse` reports
+/// [`Error::Malformed`] even though the receive itself succeeded, which drops
+/// the one signal a waiting sender needed. This drains the same way `try_recv`
+/// does but stops before the shape-specific part.
+///
+/// # Errors
+///
+/// [`Error::WouldBlock`] if nothing is waiting.
+pub(crate) fn try_recv_signal(port: &RecvRight) -> Result<()> {
+    let mut buffer = RecvBuffer([0u8; RECV_BUFFER_BYTES]);
+
+    // SAFETY: as in `recv_with` -- `buffer` is 8-aligned and `RECV_BUFFER_BYTES`
+    // long, matching the size argument.
+    let rc = unsafe {
+        mach_msg(
+            std::ptr::addr_of_mut!(buffer).cast::<mach_msg_header_t>(),
+            (MsgOptions::RECV | MsgOptions::RECV_TIMEOUT).bits(),
+            0,
+            u32::try_from(RECV_BUFFER_BYTES).expect("the buffer size fits in a u32"),
+            port.as_raw(),
+            0,
+            MACH_PORT_NULL,
+        )
+    };
+    if rc == KERN_SUCCESS {
+        Ok(())
+    } else {
+        Err(Error::from_kern(rc))
+    }
+}
+
 /// Receives without blocking, reporting [`Error::WouldBlock`] when the port is
 /// empty.
 pub(crate) fn try_recv(port: &RecvRight) -> Result<Incoming> {
@@ -517,11 +554,12 @@ fn take_port(descriptor: mach_msg_port_descriptor_t) -> Result<Option<SendRight>
 /// A message this protocol does not understand is reported as
 /// [`Error::Malformed`] rather than panicking: the service port is reachable by
 /// any process in the session, so a bad frame is an expected input, not a bug.
-fn parse(bytes: &[u8]) -> Result<Incoming> {
-    // Both shapes start with this one, so it can be read before the descriptor
-    // count says which of them actually arrived.
-    let message = read_shape::<OolMsg>(bytes)?;
-    let header = message.header;
+pub(crate) fn parse(bytes: &[u8]) -> Result<Incoming> {
+    // The header alone, before the shape: a message that is not one of ours is
+    // shorter than either shape, and a slice sized to it -- which is what a
+    // reactor that received the message hands over -- must be recognised
+    // rather than rejected for being too short.
+    let header = read_shape::<mach_msg_header_t>(bytes)?;
     let bits = MsgBits(header.msgh_bits);
 
     let reply = match bits.remote() {
@@ -532,10 +570,29 @@ fn parse(bytes: &[u8]) -> Result<Incoming> {
         _ => None,
     };
 
+    // What the kernel sends a client still waiting on its reply port when the
+    // process holding the send-once right to it dies without answering -- a
+    // daemon that exited mid-request. It is a simple message, so without this
+    // it is reported as a malformed one rather than as the peer being gone.
+    if header.msgh_id == MACH_NOTIFY_SEND_ONCE {
+        return Err(Error::PeerGone);
+    }
+
+    // The same fact about a subscription channel rather than a reply port: the
+    // peer held a plain send right, it died, and the kernel says so here
+    // because `notify::watch_no_senders` asked it to. Also simple, so it needs
+    // the same exemption from the complex-message check below.
+    if header.msgh_id == MACH_NOTIFY_NO_SENDERS {
+        return Err(Error::PeerGone);
+    }
+
     if !bits.flags().contains(MsgFlags::COMPLEX) {
         return Err(Error::Malformed("not a complex message"));
     }
 
+    // Both shapes start with this one, so it can be read before the descriptor
+    // count says which of them actually arrived.
+    let message = read_shape::<OolMsg>(bytes)?;
     let payload = take_payload(message.payload)?;
 
     let body = message.body;
@@ -558,4 +615,151 @@ fn parse(bytes: &[u8]) -> Result<Incoming> {
 /// Sends `payload` on a send-once right, consuming it.
 pub(crate) fn reply(right: SendOnceRight, payload: &[u8]) -> Result<()> {
     Outgoing::answering(right, payload).send()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use mach2::message::mach_msg_id_t;
+
+    /// A frame written out field by field in the kernel's order, rather than by
+    /// copying one of the shapes above into bytes. Building the input from the
+    /// structs under test would only check them against themselves, and the
+    /// offsets are the whole risk here.
+    ///
+    /// These are also the only tests of this module miri can run: everything
+    /// else reaches `mach_msg`, and a frame built by hand reaches the pointer
+    /// arithmetic in [`read_shape`] and [`parse`] without it.
+    fn header_bytes(bits: mach_msg_bits_t, remote: mach_port_t, id: mach_msg_id_t) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&bits.to_ne_bytes());
+        out.extend_from_slice(&0u32.to_ne_bytes()); // msgh_size, which parsing ignores
+        out.extend_from_slice(&remote.to_ne_bytes());
+        out.extend_from_slice(&MACH_PORT_NULL.to_ne_bytes()); // local
+        out.extend_from_slice(&MACH_PORT_NULL.to_ne_bytes()); // voucher
+        out.extend_from_slice(&id.to_ne_bytes());
+        out
+    }
+
+    /// An out-of-line descriptor naming no memory. That is what lets these
+    /// tests run at all: a null address of zero bytes is copied as an empty
+    /// payload and never handed to `mach_vm_deallocate`.
+    fn empty_ool() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0u64.to_ne_bytes()); // address
+        out.extend_from_slice(&[0, 0, 0]); // deallocate, copy, pad1
+        out.push(u8::try_from(MACH_MSG_OOL_DESCRIPTOR).expect("a descriptor kind is a byte"));
+        out.extend_from_slice(&0u32.to_ne_bytes()); // size
+        out
+    }
+
+    /// A port descriptor recognised as one, carrying no right to own — so no
+    /// [`SendRight`] is built and nothing is released on drop.
+    fn null_port() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&MACH_PORT_NULL.to_ne_bytes()); // name
+        out.extend_from_slice(&0u32.to_ne_bytes()); // pad1
+        out.extend_from_slice(&0u16.to_ne_bytes()); // pad2
+        out.push(u8::try_from(MACH_MSG_TYPE_MOVE_SEND).expect("a disposition is a byte"));
+        out.push(u8::try_from(MACH_MSG_PORT_DESCRIPTOR).expect("a descriptor kind is a byte"));
+        out
+    }
+
+    /// A complex message of `descriptors` descriptors, always long enough for
+    /// the longer shape so that a wrong count is refused for being wrong
+    /// rather than for being short.
+    fn complex_bytes(descriptors: mach_msg_size_t) -> Vec<u8> {
+        let mut out = header_bytes(MACH_MSGH_BITS_COMPLEX, MACH_PORT_NULL, 0);
+        out.extend_from_slice(&descriptors.to_ne_bytes());
+        out.extend(empty_ool());
+        out.extend(null_port());
+        out
+    }
+
+    #[test]
+    fn a_buffer_shorter_than_the_shape_is_refused_rather_than_read() {
+        let nearly = vec![0u8; size_of::<mach_msg_header_t>() - 1];
+        assert!(matches!(
+            read_shape::<mach_msg_header_t>(&nearly),
+            Err(Error::Malformed(_))
+        ));
+        let header_only = header_bytes(MACH_MSGH_BITS_COMPLEX, MACH_PORT_NULL, 0);
+        assert!(matches!(
+            read_shape::<OolMsg>(&header_only),
+            Err(Error::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn a_shape_is_read_out_of_a_buffer_nothing_is_aligned_for() {
+        // One byte of lead-in puts every field inside off its own alignment,
+        // which is the case `read_unaligned` is there for.
+        let mut bytes = vec![0xAA_u8];
+        bytes.extend(complex_bytes(DESCRIPTORS_WITH_PORT));
+
+        let message = read_shape::<OolPortMsg>(&bytes[1..]).expect("the shape fits");
+        let count = message.body.msgh_descriptor_count;
+        assert_eq!(count, DESCRIPTORS_WITH_PORT);
+        let payload = message.payload;
+        assert_eq!(payload.size, 0);
+        assert!(payload.address.is_null());
+        let port = message.port;
+        assert_eq!(port.name, MACH_PORT_NULL);
+    }
+
+    #[test]
+    fn a_simple_message_is_not_one_of_ours() {
+        let simple = header_bytes(0, MACH_PORT_NULL, 0);
+        assert!(matches!(parse(&simple), Err(Error::Malformed(_))));
+    }
+
+    #[test]
+    fn the_kernels_send_once_notification_reads_as_the_peer_being_gone() {
+        let notice = header_bytes(0, MACH_PORT_NULL, MACH_NOTIFY_SEND_ONCE);
+        assert!(matches!(parse(&notice), Err(Error::PeerGone)));
+    }
+
+    #[test]
+    fn a_payload_only_message_parses_with_nothing_owned() {
+        let incoming = parse(&complex_bytes(DESCRIPTORS_PAYLOAD_ONLY)).expect("a valid frame");
+        assert!(incoming.payload.is_empty());
+        assert!(incoming.reply.is_none());
+        assert!(incoming.ports.is_empty());
+    }
+
+    #[test]
+    fn a_port_carrying_message_is_read_as_the_longer_shape() {
+        let incoming = parse(&complex_bytes(DESCRIPTORS_WITH_PORT)).expect("a valid frame");
+        assert!(incoming.payload.is_empty());
+        // The descriptor is a port descriptor naming no port, so there is
+        // nothing to hand on -- reading it at all is the point.
+        assert!(incoming.ports.is_empty());
+    }
+
+    #[test]
+    fn a_descriptor_count_this_protocol_does_not_use_is_refused() {
+        let mut odd = complex_bytes(DESCRIPTORS_WITH_PORT);
+        let at = offset_of!(OolMsg, body);
+        odd[at..at + size_of::<mach_msg_size_t>()].copy_from_slice(&3_u32.to_ne_bytes());
+        assert!(matches!(parse(&odd), Err(Error::Malformed(_))));
+    }
+
+    #[test]
+    fn a_descriptor_kind_this_protocol_does_not_use_is_refused() {
+        let mut wrong = complex_bytes(DESCRIPTORS_PAYLOAD_ONLY);
+        let at = offset_of!(OolMsg, payload) + offset_of!(mach_msg_ool_descriptor_t, type_);
+        wrong[at] = u8::MAX;
+        assert!(matches!(parse(&wrong), Err(Error::Malformed(_))));
+    }
+
+    #[test]
+    fn the_dispositions_and_the_complex_flag_share_one_word_without_colliding() {
+        let bits = MsgBits::complex(Disposition::CopySend, Some(Disposition::MakeSendOnce));
+        assert_eq!(bits.remote(), Some(Disposition::CopySend));
+        assert!(bits.flags().contains(MsgFlags::COMPLEX));
+
+        let local = MsgBits(bits.raw() >> MsgBits::LOCAL_SHIFT);
+        assert_eq!(local.remote(), Some(Disposition::MakeSendOnce));
+    }
 }

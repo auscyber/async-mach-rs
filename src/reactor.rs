@@ -62,11 +62,15 @@ impl Reactor {
         }
 
         // SAFETY: `kqueue` takes no arguments and returns a descriptor or -1.
+        // SAFETY: `kqueue` takes no arguments and has no preconditions; it
+        // answers a new descriptor or -1.
         let raw = unsafe { libc::kqueue() };
         if raw < 0 {
             return Err(Error::Io(std::io::Error::last_os_error()));
         }
         // SAFETY: `raw` is a fresh descriptor nothing else owns.
+        // SAFETY: `raw` was just checked to be a real descriptor, and nothing
+        // else holds it, so this is the one owner from here on.
         let kqueue = unsafe { OwnedFd::from_raw_fd(raw) };
 
         let reactor: &'static Reactor = Box::leak(Box::new(Reactor {
@@ -90,6 +94,9 @@ impl Reactor {
 
     /// Blocks in `kevent` forever, waking whoever asked about each port.
     fn run(&self) {
+        // SAFETY: `kevent` is a C struct of integers and pointers, for which
+        // all-zero is a valid bit pattern; `kevent(2)` overwrites every entry
+        // it reports and the rest are never read.
         let mut events: [libc::kevent; EVENT_BATCH] = unsafe { std::mem::zeroed() };
         let capacity = c_int::try_from(events.len()).expect("the batch is small");
         loop {
@@ -155,6 +162,8 @@ impl Reactor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(port, waker.clone());
 
+        // SAFETY: as above -- all-zero is a valid `kevent`, and every field
+        // this call cares about is filled in immediately below.
         let mut change: libc::kevent = unsafe { std::mem::zeroed() };
         change.ident = port as usize;
         change.filter = libc::EVFILT_MACHPORT;
@@ -191,6 +200,8 @@ impl Reactor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&port);
 
+        // SAFETY: as above -- all-zero is a valid `kevent`, and every field
+        // this call cares about is filled in immediately below.
         let mut change: libc::kevent = unsafe { std::mem::zeroed() };
         change.ident = port as usize;
         change.filter = libc::EVFILT_MACHPORT;
@@ -221,14 +232,21 @@ pub struct Interest {
     port: mach_port_t,
     /// Whether a one-shot registration is currently armed, so `Drop` only
     /// bothers the kqueue when there is something to remove.
-    armed: std::cell::Cell<bool>,
+    ///
+    /// Atomic rather than a `Cell` so a future holding one is `Send`. Only the
+    /// single task polling this registration ever touches it — `Relaxed` is
+    /// enough, and the ordering that matters is the reactor's own lock around
+    /// the waker table. What it buys is that a caller may drive the future on a
+    /// thread pool rather than pinning it to the thread that made it, which is
+    /// the difference between a task and a thread per port.
+    armed: std::sync::atomic::AtomicBool,
 }
 
 impl Interest {
     pub(crate) fn new(port: &RecvRight) -> Self {
         Self {
             port: port.as_raw(),
-            armed: std::cell::Cell::new(false),
+            armed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -238,14 +256,14 @@ impl Interest {
     /// only immediately before returning [`std::task::Poll::Pending`].
     pub(crate) fn arm(&self, waker: &Waker) -> Result<()> {
         Reactor::global()?.arm(self.port, waker)?;
-        self.armed.set(true);
+        self.armed.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 }
 
 impl Drop for Interest {
     fn drop(&mut self) {
-        if self.armed.get()
+        if self.armed.load(std::sync::atomic::Ordering::Relaxed)
             && let Some(reactor) = REACTOR.get()
         {
             reactor.disarm(self.port);

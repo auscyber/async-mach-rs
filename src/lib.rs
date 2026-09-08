@@ -1,3 +1,10 @@
+// A published library's documentation is part of its interface, and so is the
+// argument for every `unsafe` block in it. Both are lints rather than habits
+// so that neither can quietly stop being true.
+#![deny(missing_docs)]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 //! Typed channels between unrelated processes, over Mach ports.
 //!
 //! One process binds a well-known service name and holds a [`Receiver<T>`]; any
@@ -5,21 +12,27 @@
 //! it values, mirroring the shape of `std`'s channels:
 //!
 //! ```no_run
-//! # use serde::{Serialize, Deserialize};
+//! # use serde::{Serialize, Deserialize, de::DeserializeOwned};
 //! # #[derive(Serialize, Deserialize)] struct Request;
 //! # #[derive(Serialize, Deserialize)] struct Response;
+//! # #[derive(Clone, Copy)] struct Json;
+//! # impl async_mach_ports::Codec for Json {
+//! #     fn encode<T: Serialize + ?Sized>(&self, v: &T) -> async_mach_ports::Result<Vec<u8>> { unimplemented!() }
+//! #     fn decode<T: DeserializeOwned>(&self, b: &[u8]) -> async_mach_ports::Result<T> { unimplemented!() }
+//! # }
 //! # fn main() -> Result<(), async_mach_ports::Error> {
 //! use async_mach_ports::{RecvPort, SendPort};
 //! # futures_lite::future::block_on(async {
-//! // The daemon.
-//! let receiver = async_mach_ports::Receiver::<Request>::bind("com.example.service")?;
+//! // The daemon. `Json` here is any type implementing `Codec`: the format is
+//! // handed to the port, not baked into the transport.
+//! let receiver = async_mach_ports::Receiver::<Request, _>::bind("com.example.service", Json)?;
 //! let delivery = receiver.recv().await?;
 //! if let Some(reply) = delivery.reply {
 //!     reply.send(&Response)?;
 //! }
 //!
-//! // A client, in some other process.
-//! let sender = async_mach_ports::Sender::<Request>::connect("com.example.service")?;
+//! // A client, in some other process, naming the same format.
+//! let sender = async_mach_ports::Sender::<Request, _>::connect("com.example.service", Json)?;
 //! let response: Response = sender.call(&Request).await?;
 //!
 //! // The same client with no executor to run on: same names, `_blocking`.
@@ -35,8 +48,45 @@
 //! registers the task's waker against a process-wide kqueue watching that port
 //! (`EVFILT_MACHPORT`), rather than parking a thread on `mach_msg`.
 //!
-//! Values are encoded with `postcard`, which is why `T` is bounded by serde's
-//! traits.
+//! Values cross the wire through a [`Codec`] — a serialise function and a
+//! deserialise function, given to a port when it is created — which is why `T`
+//! is bounded by serde's traits. This crate ships no format and depends on
+//! none: which bytes go on the wire is the protocol's decision, not the
+//! transport's, and a protocol that wants serde's declarative attributes
+//! (`#[serde(untagged)]`, `#[serde(flatten)]`) needs a *self-describing* format
+//! to get them, while one with a fixed schema may prefer a compact positional
+//! one. Writing a codec is two lines over a serde format crate; see [`Codec`].
+//!
+//! The two ends must agree on the format, and because the codec is part of each
+//! port's type, disagreeing is a compile error in any code that owns both.
+//!
+//! # Somebody else's reactor
+//!
+//! The kqueue thread is this crate's answer to "how does an executor learn a
+//! port has a message", not the only one. A process that already runs a
+//! `CFRunLoop`, a dispatch queue or a kqueue of its own can service the port
+//! natively, and [`Receiver::as_raw_port`] hands out the name it needs to.
+//! That saves the kqueue thread *and* whatever thread would have awaited the
+//! stream.
+//!
+//! Which call comes back depends on what that reactor does when the port
+//! fires, and there are two kinds:
+//!
+//! * one that **notifies** — kqueue's `EVFILT_MACHPORT`, libdispatch's
+//!   `DISPATCH_SOURCE_TYPE_MACH_RECV` — leaves the message in the kernel's
+//!   queue and says only that one is there. Call [`Receiver::try_recv`], and
+//!   keep calling it until [`Error::WouldBlock`], since one notification may
+//!   cover several messages.
+//! * one that **receives** — `CFMachPortCreateWithPort` under a `CFRunLoop` —
+//!   has already done the `mach_msg` by the time it calls back, and hands over
+//!   the message it took. Call [`Receiver::decode_message`] with those bytes.
+//!   [`Receiver::try_recv`] would not see that message; it is no longer
+//!   queued.
+//!
+//! Either way it is a trade, not a free win: the other reactor is now the one
+//! servicing the port, so a message it takes is one [`RecvPort::recv`] and
+//! [`Stream`] never see. Take this route and the port is that consumer's to
+//! service, all of it.
 
 #[cfg(not(target_os = "macos"))]
 compile_error!(
@@ -44,13 +94,22 @@ compile_error!(
 );
 
 pub mod bootstrap;
+
+mod codec;
 mod error;
 mod msg;
+mod notify;
 mod reactor;
 pub mod rights;
 
+pub use codec::Codec;
 pub use error::{Error, Result, Status};
 pub use futures_lite::Stream;
+/// A Mach port name, as the kernel and every C API spell it.
+///
+/// Re-exported so a host watching [`Receiver::as_raw_port`] with a reactor of
+/// its own can name the type without depending on `libc` for one alias.
+pub use libc::mach_port_t;
 // Named only by the sealed `Inbound` supertrait; not part of the API a caller
 // writes against, but it has to be reachable for that bound to typecheck.
 #[doc(hidden)]
@@ -58,19 +117,10 @@ pub use reactor::Interest;
 use rights::{RecvRight, SendOnceRight, SendRight};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::fmt;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-
-/// The one encode, so every operation reports the same error for the same fault.
-fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    postcard::to_allocvec(value).map_err(|_| Error::Encode)
-}
-
-/// The one decode, likewise.
-fn decode<T: DeserializeOwned>(payload: &[u8]) -> Result<T> {
-    postcard::from_bytes(payload).map_err(|_| Error::Decode)
-}
 
 /// Attempts a receive and, if the port is empty, arms a one-shot wakeup.
 /// Trying first is required for correctness: the kqueue registration only
@@ -124,15 +174,16 @@ async fn send_async(
 ///
 /// Only one process can hold this for a given name — that is what a receive
 /// right means — so binding is also how a daemon claims singleton status.
-#[derive(Debug)]
-pub struct Receiver<T> {
+pub struct Receiver<T, C> {
     port: RecvRight,
     interest: Interest,
+    codec: C,
     _value: PhantomData<fn() -> T>,
 }
 
-impl<T: DeserializeOwned> Receiver<T> {
-    /// Takes ownership of the service name.
+impl<T: DeserializeOwned, C: Codec> Receiver<T, C> {
+    /// Takes ownership of the service name, decoding what arrives with
+    /// `codec`.
     ///
     /// Tries launchd's `MachServices` handover first and falls back to
     /// registering the name directly, so the same call works whether the process
@@ -141,28 +192,133 @@ impl<T: DeserializeOwned> Receiver<T> {
     /// # Errors
     ///
     /// Returns [`Error::AlreadyRunning`] if another process holds the name.
-    pub fn bind(service: &str) -> Result<Self> {
+    pub fn bind(service: &str, codec: C) -> Result<Self> {
         let port = match bootstrap::check_in(service) {
             Ok(port) => port,
             // Not a launchd job, so publish the name ourselves.
             Err(Error::NotRunning) => bootstrap::register(service)?,
             Err(err) => return Err(err),
         };
-        Ok(Self::from_port(port))
+        Ok(Self::from_port(port, codec))
     }
 
-    fn from_port(port: RecvRight) -> Self {
+    fn poll_delivery(&self, cx: &Context<'_>) -> Poll<Result<Delivery<T, C>>> {
+        poll_recv(&self.port, &self.interest, cx).map(|result| {
+            result.and_then(|incoming| Delivery::from_incoming(incoming, &self.codec))
+        })
+    }
+
+    /// Takes a message if one is already queued, without waiting.
+    ///
+    /// The third way to receive, beside [`RecvPort::recv`]'s future and
+    /// [`RecvPort::recv_blocking`]'s parked thread. This one neither suspends
+    /// nor blocks, which is what a caller driving an event loop of its own
+    /// needs once something has told it the port is readable.
+    ///
+    /// All three end at the same receive and the same parse; they differ only
+    /// in who does the waiting -- an executor, the calling thread, or a
+    /// notifier outside this crate. That is the whole of the distinction, and
+    /// this crate takes no view on which is right.
+    ///
+    /// This is for a reactor that *notifies*: kqueue's `EVFILT_MACHPORT`,
+    /// libdispatch's `DISPATCH_SOURCE_TYPE_MACH_RECV`. A reactor that
+    /// *receives* — `CFMachPort` under a `CFRunLoop` does — has already taken
+    /// the message off the queue by the time it says so, and its consumer
+    /// wants [`Self::decode_message`] instead.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WouldBlock`] when the port is empty, which is the ordinary
+    /// answer for a caller that guessed early rather than a fault. Otherwise
+    /// as [`RecvPort::recv`].
+    pub fn try_recv(&self) -> Result<Delivery<T, C>> {
+        Delivery::from_incoming(msg::try_recv(&self.port)?, &self.codec)
+    }
+
+    /// Reads a message somebody else's reactor already received on this port.
+    ///
+    /// `CFRunLoop` does the `mach_msg` itself for a `CFMachPort` and hands the
+    /// dequeued message to its callout, so a consumer on that route never gets
+    /// to call [`Self::try_recv`] for it: by the time the callout runs the
+    /// message is out of the kernel's queue and only these bytes are left.
+    /// This turns them back into a [`Delivery`] — the same parse the other
+    /// three receives end at — so the message layout, its trailer and its
+    /// out-of-line memory still never leave this crate.
+    ///
+    /// # Safety
+    ///
+    /// `message` must be a Mach message the kernel delivered on *this*
+    /// receiver's port, whose rights and out-of-line memory nothing else has
+    /// consumed or will consume, and it must be passed here at most once.
+    /// Parsing takes ownership of both: the payload's mapping is copied out
+    /// and unmapped, and a reply port becomes a [`Reply`] that will be
+    /// released. Bytes that are not such a message can name a mapping this
+    /// task did not receive, which is why this is `unsafe` rather than merely
+    /// fallible.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] if the bytes are not a message this protocol
+    /// wrote, [`Error::PeerGone`] for the kernel's send-once notification that
+    /// arrives on a reply port when the peer died holding the right, and
+    /// [`Error::Decode`] if the payload is not a `T`.
+    pub unsafe fn decode_message(&self, message: &[u8]) -> Result<Delivery<T, C>> {
+        Delivery::from_incoming(msg::parse(message)?, &self.codec)
+    }
+}
+
+impl<T, C> Receiver<T, C> {
+    fn from_port(port: RecvRight, codec: C) -> Self {
         let interest = Interest::new(&port);
         Self {
             port,
             interest,
+            codec,
             _value: PhantomData,
         }
     }
 
-    fn poll_delivery(&self, cx: &Context<'_>) -> Poll<Result<Delivery<T>>> {
-        poll_recv(&self.port, &self.interest, cx)
-            .map(|result| result.and_then(Delivery::from_incoming))
+    /// The format this end decodes with, as it was handed to [`Self::bind`].
+    pub const fn codec(&self) -> &C {
+        &self.codec
+    }
+
+    /// The receive right, for a caller that wants to watch this port itself.
+    ///
+    /// The kqueue reactor is one way to learn a port has a message, not the
+    /// only one, and not one every consumer wants: a Lua module, a library
+    /// embedded in someone else's runtime, or a process already pumping a
+    /// `CFRunLoop` all have a loop of their own and no use for a second
+    /// thread. Any of them can watch this name.
+    ///
+    /// **The name is for watching, not for receiving.** The message layout,
+    /// its trailer and its out-of-line memory belong to this crate, and one of
+    /// two calls is what keeps them here: [`Self::try_recv`] where the watcher
+    /// only notifies (kqueue `EVFILT_MACHPORT`, dispatch `MACH_RECV`), or
+    /// [`Self::decode_message`] where it does the `mach_msg` itself and hands
+    /// the message over (`CFMachPort`). A caller that instead calls `mach_msg`
+    /// on this right owns every one of those problems, including releasing
+    /// rights and unmapping payloads.
+    ///
+    /// Watching it and polling the [`Stream`] at the same time is a mistake
+    /// either way: a receiving watcher takes the message before the stream can
+    /// see it, and a notifying one races the stream for each message.
+    ///
+    /// The right stays owned by this [`Receiver`] -- the name is borrowed for
+    /// as long as it lives, and releasing it is still this value's `Drop`.
+    #[must_use]
+    pub fn as_raw_port(&self) -> mach_port_t {
+        self.port.as_raw()
+    }
+}
+
+/// Written by hand rather than derived so that neither the message type nor the
+/// codec has to be [`Debug`](fmt::Debug) for a port to be printable.
+impl<T, C> fmt::Debug for Receiver<T, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Receiver")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
     }
 }
 
@@ -171,8 +327,8 @@ impl<T: DeserializeOwned> Receiver<T> {
 /// The stream does not end on its own: a [`Error::Decode`] item is one bad
 /// client, not the end of the service, so callers should log such an item and
 /// keep polling rather than break.
-impl<T: DeserializeOwned> Stream for Receiver<T> {
-    type Item = Result<Delivery<T>>;
+impl<T: DeserializeOwned, C: Codec> Stream for Receiver<T, C> {
+    type Item = Result<Delivery<T, C>>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.poll_delivery(cx).map(Some)
@@ -180,30 +336,46 @@ impl<T: DeserializeOwned> Stream for Receiver<T> {
 }
 
 /// One value off the wire, with whatever the sender attached to it.
-#[derive(Debug)]
-pub struct Delivery<T> {
+///
+/// The channels back carry the receiving port's codec, so an answer is encoded
+/// the same way the question was decoded without the handler having to say so.
+pub struct Delivery<T, C> {
     /// The decoded value.
     pub value: T,
     /// Where the answer goes, when the sender used [`Sender::call`]. A
     /// [`Sender::send`] leaves this `None`.
-    pub reply: Option<Reply>,
+    pub reply: Option<Reply<C>>,
     /// The channel a [`Sender::subscribe`] asked for events on.
-    pub subscriber: Option<Subscriber>,
+    pub subscriber: Option<Subscriber<C>>,
 }
 
-impl<T: DeserializeOwned> Delivery<T> {
+impl<T: DeserializeOwned, C: Codec> Delivery<T, C> {
     /// Decodes one wire message into a delivery. Shared by the polled and the
     /// blocking receive so the two cannot drift on what a message means.
-    fn from_incoming(incoming: msg::Incoming) -> Result<Self> {
+    fn from_incoming(incoming: msg::Incoming, codec: &C) -> Result<Self> {
         Ok(Self {
-            value: decode(&incoming.payload)?,
-            reply: incoming.reply.map(|right| Reply { right }),
-            subscriber: incoming
-                .ports
-                .into_iter()
-                .next()
-                .map(|right| Subscriber { right }),
+            value: codec.decode(&incoming.payload)?,
+            reply: incoming.reply.map(|right| Reply {
+                right,
+                codec: codec.clone(),
+            }),
+            subscriber: incoming.ports.into_iter().next().map(|right| Subscriber {
+                right,
+                codec: codec.clone(),
+            }),
         })
+    }
+}
+
+/// Written by hand so that only the value type, not the codec, needs to be
+/// [`Debug`](fmt::Debug).
+impl<T: fmt::Debug, C> fmt::Debug for Delivery<T, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Delivery")
+            .field("value", &self.value)
+            .field("reply", &self.reply)
+            .field("subscriber", &self.subscriber)
+            .finish()
     }
 }
 
@@ -212,12 +384,22 @@ impl<T: DeserializeOwned> Delivery<T> {
 /// Consuming `self` on send matches the kernel: the underlying send-once right
 /// is spent when the message goes out, so a second use could not work even if
 /// the type allowed it.
-#[derive(Debug)]
-pub struct Reply {
+pub struct Reply<C> {
     right: SendOnceRight,
+    codec: C,
 }
 
-impl Reply {
+/// Written by hand so that the codec does not have to be
+/// [`Debug`](fmt::Debug).
+impl<C> fmt::Debug for Reply<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reply")
+            .field("right", &self.right)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: Codec> Reply<C> {
     /// Answers the sender. Not `async`: a send-once right's queue has never
     /// been used and never will be again, so there is no full-queue case to
     /// wait on.
@@ -226,8 +408,8 @@ impl Reply {
     ///
     /// Returns [`Error::PeerGone`] if the sender stopped waiting and exited,
     /// which is normal — a client interrupted mid-request does exactly this.
-    pub fn send<R: Serialize>(self, value: &R) -> Result<()> {
-        let payload = postcard::to_allocvec(value).map_err(|_| Error::Encode)?;
+    pub fn send<R: Serialize + ?Sized>(self, value: &R) -> Result<()> {
+        let payload = self.codec.encode(value)?;
         msg::reply(self.right, &payload)
     }
 }
@@ -236,12 +418,22 @@ impl Reply {
 ///
 /// Unlike [`Reply`] this survives the value that delivered it: the daemon keeps
 /// it and pushes to it for as long as the subscriber lives.
-#[derive(Debug)]
-pub struct Subscriber {
+pub struct Subscriber<C> {
     right: SendRight,
+    codec: C,
 }
 
-impl Subscriber {
+/// Written by hand so that the codec does not have to be
+/// [`Debug`](fmt::Debug).
+impl<C> fmt::Debug for Subscriber<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Subscriber")
+            .field("right", &self.right)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: Codec> Subscriber<C> {
     /// Pushes one event, without ever waiting. Deliberately not `async`: a
     /// subscriber that has stopped reading must not be able to stall the
     /// window manager, so a full queue drops the event rather than applying
@@ -252,11 +444,86 @@ impl Subscriber {
     /// [`Error::PeerGone`] means the subscriber's process is gone and it should
     /// be dropped. [`Error::WouldBlock`] means it is alive but not keeping up;
     /// the event is lost but the subscriber should be kept.
-    pub fn try_send<E: Serialize>(&self, value: &E) -> Result<()> {
-        let payload = encode(value)?;
+    pub fn try_send<E: Serialize + ?Sized>(&self, value: &E) -> Result<()> {
+        let payload = self.codec.encode(value)?;
         msg::Outgoing::new(&self.right, &payload)
             .without_waiting()
             .send()
+    }
+
+    /// Pushes one event, **waiting without a thread** when the subscriber has
+    /// no room for it.
+    ///
+    /// The one to reach for. [`Self::try_send`] throws the event away when the
+    /// queue is full and [`Self::send_blocking`] parks a whole thread on it;
+    /// this does neither, so a caller can hold one task per subscriber instead
+    /// of one thread.
+    ///
+    /// The fast path is `try_send` — a Mach send to a port with room does not
+    /// block, so the common case never waits at all. Only a full queue reaches
+    /// the slow path, which asks the kernel for `MACH_NOTIFY_SEND_POSSIBLE` and
+    /// awaits that notification on a port the reactor watches. Nothing polls in
+    /// between.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future drops the notification port with it, so an abandoned
+    /// send leaves no registration behind. The event is not sent.
+    ///
+    /// # Concurrent calls
+    ///
+    /// Await at most one `send` per subscriber at a time. The kernel keeps one
+    /// `MACH_NOTIFY_SEND_POSSIBLE` request per destination; a second call while
+    /// one is already waiting displaces the first, which then waits for a
+    /// notification that will not come.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::PeerGone`] means the subscriber's process is gone and the
+    /// channel should be dropped. There is no [`Error::WouldBlock`] — that case
+    /// is the wait.
+    pub async fn send<E: Serialize + ?Sized>(&self, value: &E) -> Result<()> {
+        let payload = self.codec.encode(value)?;
+        loop {
+            match msg::Outgoing::new(&self.right, &payload)
+                .without_waiting()
+                .send()
+            {
+                Err(Error::WouldBlock) => {}
+                other => return other,
+            }
+
+            // Full. Ask to be told when it is not, and await that -- the
+            // notification is a message on a port of our own, which is
+            // something the reactor can already wait for.
+            let sendable = notify::Sendable::request(self.right.as_raw())?;
+            notify::Ready::new(&sendable).await;
+            sendable.consume();
+        }
+    }
+
+    /// Pushes one event, parking the calling thread until the subscriber has
+    /// room for it.
+    ///
+    /// For a caller with no executor to yield to -- a thread whose whole
+    /// purpose is to wait. Where there *is* one, [`Self::send`] does the same
+    /// waiting without holding a thread down for it.
+    ///
+    /// A Mach port has no writable event (`EVFILT_MACHPORT` reports arrivals
+    /// only), so waiting in the kernel is how a sender learns that space
+    /// appeared without polling for it: the thread is woken at the moment the
+    /// subscriber takes a message, and costs nothing until then.
+    ///
+    /// Never call this from a thread that something else is waiting on.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::PeerGone`] means the subscriber's process is gone and the
+    /// channel should be dropped. There is no [`Error::WouldBlock`] here --
+    /// that case is the wait.
+    pub fn send_blocking<E: Serialize + ?Sized>(&self, value: &E) -> Result<()> {
+        let payload = self.codec.encode(value)?;
+        msg::Outgoing::new(&self.right, &payload).send()
     }
 }
 
@@ -264,10 +531,20 @@ impl Subscriber {
 ///
 /// Cheap to hold and reusable across any number of values, so a long-lived
 /// client looks the name up once.
-#[derive(Debug)]
-pub struct Sender<T> {
+pub struct Sender<T, C> {
     service: SendRight,
+    codec: C,
     _value: PhantomData<fn(T)>,
+}
+
+/// Written by hand rather than derived so that neither the message type nor the
+/// codec has to be [`Debug`](fmt::Debug) for a port to be printable.
+impl<T, C> fmt::Debug for Sender<T, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sender")
+            .field("service", &self.service)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The accessors the port traits are built on. Private, which is what seals
@@ -295,6 +572,14 @@ pub trait SendPort: sealed::Outbound {
     /// What this end carries.
     type Message: Serialize;
 
+    /// The format it is encoded in — every value crossing this end, including
+    /// the answers to [`Self::call`] and the events a [`Self::subscribe`]
+    /// yields, so a channel cannot be half in one format and half in another.
+    type Codec: Codec;
+
+    /// The codec this end was created with.
+    fn codec(&self) -> &Self::Codec;
+
     /// Sends a value and does not wait for an answer.
     ///
     /// # Errors
@@ -302,7 +587,7 @@ pub trait SendPort: sealed::Outbound {
     /// Returns [`Error::PeerGone`] if the receiver is gone.
     fn send(&self, value: &Self::Message) -> impl Future<Output = Result<()>> {
         async move {
-            let payload = encode(value)?;
+            let payload = self.codec().encode(value)?;
             send_async(self.send_right(), &payload, None).await
         }
     }
@@ -323,7 +608,7 @@ pub trait SendPort: sealed::Outbound {
             let interest = Interest::new(&port);
             let incoming =
                 futures_lite::future::poll_fn(|cx| poll_recv(&port, &interest, cx)).await?;
-            decode(&incoming.payload)
+            self.codec().decode(&incoming.payload)
         }
     }
 
@@ -338,12 +623,15 @@ pub trait SendPort: sealed::Outbound {
     fn subscribe<E: DeserializeOwned>(
         &self,
         value: &Self::Message,
-    ) -> impl Future<Output = Result<Receiver<E>>> {
+    ) -> impl Future<Output = Result<Receiver<E, Self::Codec>>> {
         async move {
-            let payload = encode(value)?;
+            let payload = self.codec().encode(value)?;
             let port = RecvRight::alloc()?;
             send_async(self.send_right(), &payload, Some(&port)).await?;
-            Ok(Receiver::from_port(port))
+            // After the send, never before: the peer's send right is what the
+            // notification is armed against.
+            notify::watch_no_senders(&port)?;
+            Ok(Receiver::from_port(port, self.codec().clone()))
         }
     }
 
@@ -353,7 +641,7 @@ pub trait SendPort: sealed::Outbound {
     ///
     /// Returns [`Error::PeerGone`] if the receiver is gone.
     fn send_blocking(&self, value: &Self::Message) -> Result<()> {
-        msg::Outgoing::new(self.send_right(), &encode(value)?).send()
+        msg::Outgoing::new(self.send_right(), &self.codec().encode(value)?).send()
     }
 
     /// [`Self::call`] without an executor.
@@ -364,7 +652,7 @@ pub trait SendPort: sealed::Outbound {
     /// [`Error::Decode`] if the answer is not an `R`.
     fn call_blocking<R: DeserializeOwned>(&self, value: &Self::Message) -> Result<R> {
         let port = self.request(value, Carried::AsReply)?;
-        decode(&msg::recv(&port)?.payload)
+        self.codec().decode(&msg::recv(&port)?.payload)
     }
 
     /// [`Self::subscribe`] without an executor.
@@ -375,10 +663,12 @@ pub trait SendPort: sealed::Outbound {
     fn subscribe_blocking<E: DeserializeOwned>(
         &self,
         value: &Self::Message,
-    ) -> Result<Receiver<E>> {
-        Ok(Receiver::from_port(
-            self.request(value, Carried::AsChannel)?,
-        ))
+    ) -> Result<Receiver<E, Self::Codec>> {
+        let port = self.request(value, Carried::AsChannel)?;
+        // As in `subscribe`: armed after the send, so the count it arms
+        // against already includes the right the peer was given.
+        notify::watch_no_senders(&port)?;
+        Ok(Receiver::from_port(port, self.codec().clone()))
     }
 
     /// Everything a request does except wait for the answer: encode, allocate
@@ -387,7 +677,7 @@ pub trait SendPort: sealed::Outbound {
     /// about — one polls it, the other blocks on it.
     #[doc(hidden)]
     fn request(&self, value: &Self::Message, carried: Carried) -> Result<RecvRight> {
-        let payload = encode(value)?;
+        let payload = self.codec().encode(value)?;
         let port = RecvRight::alloc()?;
         let message = msg::Outgoing::new(self.send_right(), &payload);
         match carried {
@@ -417,6 +707,13 @@ pub trait RecvPort: sealed::Inbound {
     /// What this end carries.
     type Message: DeserializeOwned;
 
+    /// The format it arrives in — and the format a [`Reply`] or [`Subscriber`]
+    /// off one of these deliveries answers in.
+    type Codec: Codec;
+
+    /// The codec this end was created with.
+    fn codec(&self) -> &Self::Codec;
+
     /// Waits for the next value.
     ///
     /// # Errors
@@ -425,10 +722,10 @@ pub trait RecvPort: sealed::Inbound {
     /// type. The service port is reachable by any process in the session, so
     /// that is an expected input, not a fatal condition — log it and call
     /// `recv` again.
-    fn recv(&self) -> impl Future<Output = Result<Delivery<Self::Message>>> {
+    fn recv(&self) -> impl Future<Output = Result<Delivery<Self::Message, Self::Codec>>> {
         futures_lite::future::poll_fn(|cx| {
             poll_recv(self.recv_right(), self.interest(), cx)
-                .map(|r| r.and_then(Delivery::from_incoming))
+                .map(|r| r.and_then(|incoming| Delivery::from_incoming(incoming, self.codec())))
         })
     }
 
@@ -438,22 +735,27 @@ pub trait RecvPort: sealed::Inbound {
     /// # Errors
     ///
     /// Returns [`Error::Decode`] on the same terms as [`Self::recv`].
-    fn recv_blocking(&self) -> Result<Delivery<Self::Message>> {
-        Delivery::from_incoming(msg::recv(self.recv_right())?)
+    fn recv_blocking(&self) -> Result<Delivery<Self::Message, Self::Codec>> {
+        Delivery::from_incoming(msg::recv(self.recv_right())?, self.codec())
     }
 }
 
-impl<T> sealed::Outbound for Sender<T> {
+impl<T, C> sealed::Outbound for Sender<T, C> {
     fn send_right(&self) -> &SendRight {
         &self.service
     }
 }
 
-impl<T: Serialize> SendPort for Sender<T> {
+impl<T: Serialize, C: Codec> SendPort for Sender<T, C> {
     type Message = T;
+    type Codec = C;
+
+    fn codec(&self) -> &C {
+        &self.codec
+    }
 }
 
-impl<T> sealed::Inbound for Receiver<T> {
+impl<T, C> sealed::Inbound for Receiver<T, C> {
     fn recv_right(&self) -> &RecvRight {
         &self.port
     }
@@ -463,31 +765,39 @@ impl<T> sealed::Inbound for Receiver<T> {
     }
 }
 
-impl<T: DeserializeOwned> RecvPort for Receiver<T> {
+impl<T: DeserializeOwned, C: Codec> RecvPort for Receiver<T, C> {
     type Message = T;
+    type Codec = C;
+
+    fn codec(&self) -> &C {
+        &self.codec
+    }
 }
 
-impl<T: Serialize> Sender<T> {
-    /// Finds the service.
+impl<T: Serialize, C: Codec> Sender<T, C> {
+    /// Finds the service, encoding what is sent to it with `codec`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::NotRunning`] when nothing has bound the name — the
     /// ordinary "the service isn't running" that clients should report as such.
-    pub fn connect(service: &str) -> Result<Self> {
+    pub fn connect(service: &str, codec: C) -> Result<Self> {
         Ok(Self {
             service: bootstrap::look_up(service)?,
+            codec,
             _value: PhantomData,
         })
     }
 }
 
-impl<T> Clone for Sender<T> {
+impl<T, C: Clone> Clone for Sender<T, C> {
     /// Cloning duplicates the port right, so every clone reaches the same
-    /// service and the last one dropped releases it.
+    /// service and the last one dropped releases it. The codec comes along, so
+    /// a clone cannot end up speaking a different format from its original.
     fn clone(&self) -> Self {
         Self {
             service: self.service.duplicate(),
+            codec: self.codec.clone(),
             _value: PhantomData,
         }
     }

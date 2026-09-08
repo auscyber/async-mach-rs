@@ -1,11 +1,14 @@
 //! End-to-end tests over a real Mach service: each test binds a name,
 //! connects from another task, and exchanges typed values.
 
+mod support;
+
 use async_mach_ports::{Error, Receiver, Sender};
 use async_mach_ports::{RecvPort, SendPort};
 use futures_lite::StreamExt;
 use futures_lite::future::block_on;
 use serde::{Deserialize, Serialize};
+use support::Postcard;
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 enum Request {
@@ -36,9 +39,9 @@ fn service_name(test: &str) -> String {
 }
 
 /// Connects, tolerating the receiver not having bound the name quite yet.
-fn connect<T: Serialize>(name: &str) -> Sender<T> {
+fn connect<T: Serialize>(name: &str) -> Sender<T, Postcard> {
     loop {
-        match Sender::connect(name) {
+        match Sender::connect(name, Postcard) {
             Ok(sender) => return sender,
             Err(Error::NotRunning) => std::thread::yield_now(),
             Err(err) => panic!("connect: {err}"),
@@ -49,7 +52,7 @@ fn connect<T: Serialize>(name: &str) -> Sender<T> {
 #[test]
 fn a_call_gets_its_reply() {
     let name = service_name("call");
-    let receiver = Receiver::<Request>::bind(&name).expect("bind");
+    let receiver = Receiver::<Request, _>::bind(&name, Postcard).expect("bind");
 
     let client_name = name.clone();
     let client = std::thread::spawn(move || {
@@ -80,7 +83,7 @@ fn a_call_gets_its_reply() {
 #[test]
 fn a_reply_can_be_sent_from_another_thread() {
     let name = service_name("offthread");
-    let receiver = Receiver::<Request>::bind(&name).expect("bind");
+    let receiver = Receiver::<Request, _>::bind(&name, Postcard).expect("bind");
 
     let client_name = name.clone();
     let client = std::thread::spawn(move || {
@@ -110,7 +113,7 @@ fn a_reply_can_be_sent_from_another_thread() {
 #[test]
 fn a_large_value_survives() {
     let name = service_name("large");
-    let receiver = Receiver::<Request>::bind(&name).expect("bind");
+    let receiver = Receiver::<Request, _>::bind(&name, Postcard).expect("bind");
 
     // Past the inline limit and not a page multiple, so an off-by-one in the
     // descriptor size would show up.
@@ -143,7 +146,7 @@ fn a_large_value_survives() {
 #[test]
 fn a_send_has_no_reply_channel() {
     let name = service_name("oneway");
-    let receiver = Receiver::<Request>::bind(&name).expect("bind");
+    let receiver = Receiver::<Request, _>::bind(&name, Postcard).expect("bind");
 
     let client_name = name.clone();
     std::thread::spawn(move || {
@@ -160,7 +163,7 @@ fn a_send_has_no_reply_channel() {
 #[test]
 fn a_subscriber_receives_pushed_events() {
     let name = service_name("subscribe");
-    let receiver = Receiver::<Request>::bind(&name).expect("bind");
+    let receiver = Receiver::<Request, _>::bind(&name, Postcard).expect("bind");
 
     let client_name = name.clone();
     let client = std::thread::spawn(move || {
@@ -180,7 +183,7 @@ fn a_subscriber_receives_pushed_events() {
 #[test]
 fn a_subscription_is_a_stream_of_events() {
     let name = service_name("stream");
-    let receiver = Receiver::<Request>::bind(&name).expect("bind");
+    let receiver = Receiver::<Request, _>::bind(&name, Postcard).expect("bind");
 
     let client_name = name.clone();
     let client = std::thread::spawn(move || {
@@ -213,7 +216,7 @@ fn a_subscription_is_a_stream_of_events() {
 #[test]
 fn a_receiver_is_a_stream_of_deliveries() {
     let name = service_name("recvstream");
-    let mut receiver = Receiver::<Request>::bind(&name).expect("bind");
+    let mut receiver = Receiver::<Request, _>::bind(&name, Postcard).expect("bind");
 
     let client_name = name.clone();
     std::thread::spawn(move || {
@@ -245,7 +248,7 @@ fn a_receiver_is_a_stream_of_deliveries() {
 #[test]
 fn a_dead_subscriber_is_reported_as_gone() {
     let name = service_name("death");
-    let receiver = Receiver::<Request>::bind(&name).expect("bind");
+    let receiver = Receiver::<Request, _>::bind(&name, Postcard).expect("bind");
 
     let client_name = name.clone();
     let client = std::thread::spawn(move || {
@@ -269,7 +272,7 @@ fn a_dead_subscriber_is_reported_as_gone() {
 #[test]
 fn a_mistyped_value_is_reported_and_survivable() {
     let name = service_name("mistyped");
-    let receiver = Receiver::<Request>::bind(&name).expect("bind");
+    let receiver = Receiver::<Request, _>::bind(&name, Postcard).expect("bind");
 
     let client_name = name.clone();
     std::thread::spawn(move || {
@@ -294,9 +297,9 @@ fn a_mistyped_value_is_reported_and_survivable() {
 #[test]
 fn a_second_bind_is_refused() {
     let name = service_name("conflict");
-    let _first = Receiver::<Request>::bind(&name).expect("bind");
+    let _first = Receiver::<Request, _>::bind(&name, Postcard).expect("bind");
 
-    match Receiver::<Request>::bind(&name) {
+    match Receiver::<Request, _>::bind(&name, Postcard) {
         Err(Error::AlreadyRunning) => {}
         Ok(_) => panic!("the second bind should have been refused"),
         Err(err) => panic!("expected AlreadyRunning, got {err:?}"),
@@ -305,7 +308,7 @@ fn a_second_bind_is_refused() {
 
 #[test]
 fn connecting_to_nothing_reports_not_running() {
-    match Sender::<Request>::connect(&service_name("absent")) {
+    match Sender::<Request, _>::connect(&service_name("absent"), Postcard) {
         Err(Error::NotRunning) => {}
         Ok(_) => panic!("connected to a service that does not exist"),
         Err(err) => panic!("expected NotRunning, got {err:?}"),
@@ -316,7 +319,7 @@ fn connecting_to_nothing_reports_not_running() {
 #[test]
 fn a_blocking_call_gets_its_reply() {
     let name = service_name("blocking-call");
-    let receiver = Receiver::<Request>::bind(&name).expect("bind");
+    let receiver = Receiver::<Request, _>::bind(&name, Postcard).expect("bind");
 
     let client_name = name.clone();
     let client = std::thread::spawn(move || {
@@ -345,7 +348,7 @@ fn a_blocking_call_gets_its_reply() {
 #[test]
 fn a_blocking_send_arrives_without_a_reply_port() {
     let name = service_name("blocking-send");
-    let receiver = Receiver::<Request>::bind(&name).expect("bind");
+    let receiver = Receiver::<Request, _>::bind(&name, Postcard).expect("bind");
 
     let client_name = name.clone();
     std::thread::spawn(move || {

@@ -1,12 +1,11 @@
 [package]
 name = "async-mach-ports"
-version = "0.1.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95.0"
 description = "Typed async channels between unrelated processes over Mach ports, with a kqueue reactor."
 license = "MIT"
 repository = "https://github.com/auscyber/async-mach-rs"
-homepage = "https://github.com/auscyber/async-mach-rs"
 readme = "README.md"
 keywords = ["mach", "ipc", "macos", "async", "bootstrap"]
 categories = ["os::macos-apis", "asynchronous"]
@@ -14,6 +13,7 @@ exclude = [".claude", ".mcp.json", ".envrc", ".direnv", ".devenv*", "devenv.*"]
 
 [package.metadata.docs.rs]
 targets = ["aarch64-apple-darwin"]
+all-features = true
 
 [lints.clippy]
 pedantic = "warn"
@@ -23,6 +23,15 @@ bitflags = "2.13"
 futures-lite = "2.6"
 libc = "0.2"
 mach2 = "0.6"
-postcard = { version = "1.1.3", features = ["use-std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_repr = "0.1"
+
+# Formats the tests and doctests write `Codec` impls over. Nothing in the
+# crate itself depends on a serialisation format.
+[dev-dependencies]
+# Stands in for the foreign reactor in `tests/foreign_reactor.rs`: that test has
+# to do the `mach_msg` receive itself, which is exactly the thing a `CFRunLoop`
+# would be doing for a consumer that took the same route.
+mach2 = "0.6"
+postcard = { version = "1.1.3", features = ["use-std"] }
+rmp-serde = "1.3"

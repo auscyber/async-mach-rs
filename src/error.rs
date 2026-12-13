@@ -2,11 +2,12 @@
 //! naming rather than passing through as numbers.
 
 use mach2::bootstrap::{
-    BOOTSTRAP_NAME_IN_USE, BOOTSTRAP_SERVICE_ACTIVE, BOOTSTRAP_UNKNOWN_SERVICE,
+    BOOTSTRAP_NAME_IN_USE, BOOTSTRAP_SERVICE_ACTIVE, BOOTSTRAP_UNKNOWN_SERVICE, bootstrap_strerror,
 };
 use mach2::kern_return::kern_return_t;
 use mach2::message::{MACH_RCV_TIMED_OUT, MACH_SEND_INVALID_DEST, MACH_SEND_TIMED_OUT};
 use serde_repr::{Deserialize_repr, Serialize_repr};
+use std::ffi::CStr;
 use std::fmt;
 
 /// The result of a transport operation.
@@ -119,6 +120,27 @@ impl Error {
     }
 }
 
+/// Asks macOS for the human-readable description of a bootstrap or Mach status
+/// code.
+///
+/// `bootstrap_strerror` covers the `BOOTSTRAP_*` range itself and delegates
+/// kernel and Mach IPC codes to `mach_error_string`. It returns null for some
+/// out-of-range values, in which case [`Error`]'s [`fmt::Display`] falls back
+/// to the hex code alone.
+fn mach_error_string(rc: kern_return_t) -> Option<&'static str> {
+    // SAFETY: `bootstrap_strerror` is a read-only lookup over static string
+    // tables in `libxpc` and `libsystem_kernel`; it accepts any `kern_return_t`
+    // and returns either null or a static NUL-terminated C string.
+    let ptr = unsafe { bootstrap_strerror(rc) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` was checked for null above and points to a static
+    // NUL-terminated string owned by libSystem.
+    let msg = unsafe { CStr::from_ptr(ptr) }.to_str().ok()?;
+    (!msg.is_empty()).then_some(msg)
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -131,9 +153,41 @@ impl fmt::Display for Error {
             Self::Io(err) => write!(f, "{err}"),
             Self::Encode => write!(f, "the value could not be encoded"),
             Self::Decode => write!(f, "the message did not decode as the expected type"),
-            Self::Mach(rc) => write!(f, "mach error {rc:#010x}"),
+            Self::Mach(rc) => match mach_error_string(*rc) {
+                Some(desc) => write!(f, "mach error {rc:#010x}: {desc}"),
+                None => write!(f, "mach error {rc:#010x}"),
+            },
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mach2::bootstrap::BOOTSTRAP_NOT_PRIVILEGED;
+    use mach2::kern_return::KERN_INVALID_ARGUMENT;
+
+    #[test]
+    fn bootstrap_errors_display_their_os_description() {
+        let rc = BOOTSTRAP_NOT_PRIVILEGED.cast_signed();
+        let rendered = Error::from_kern(rc).to_string();
+        assert_eq!(rendered, "mach error 0x0000044c: Permission denied");
+    }
+
+    #[test]
+    fn kernel_errors_display_their_os_description() {
+        let rendered = Error::from_kern(KERN_INVALID_ARGUMENT).to_string();
+        assert_eq!(
+            rendered,
+            "mach error 0x00000004: (os/kern) invalid argument"
+        );
+    }
+
+    #[test]
+    fn unrecognised_codes_fall_back_to_hex() {
+        let rendered = Error::Mach(-1).to_string();
+        assert_eq!(rendered, "mach error 0xffffffff");
+    }
+}
